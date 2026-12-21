@@ -43,7 +43,7 @@ class MetaClient(private val dir: File) {
         return try {
             val m = JSONObject(Http.get("https://v3-cinemeta.strem.io/meta/movie/$imdbId.json", 10_000)).getJSONObject("meta")
             val info = MovieInfo(
-                description = m.optString("description").trim(),
+                description = unescape(m.optString("description").trim()),
                 directors = strings(m.optJSONArray("director")),
                 cast = strings(m.optJSONArray("cast")),
             )
@@ -57,11 +57,15 @@ class MetaClient(private val dir: File) {
         }
     }
 
-    private fun strings(a: JSONArray?) = if (a == null) emptyList() else (0 until a.length()).map { a.getString(it) }
+    private fun strings(a: JSONArray?) = if (a == null) emptyList() else (0 until a.length()).map { unescape(a.getString(it)) }
+
+    /** Cinemeta sometimes sends HTML entities ("Shin&apos;ichi"). */
+    private fun unescape(s: String): String =
+        if ('&' !in s) s else android.text.Html.fromHtml(s, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
 
     private fun toJson(i: MovieInfo) = JSONObject().put("description", i.description)
         .put("director", JSONArray(i.directors)).put("cast", JSONArray(i.cast))
 
     private fun fromJson(o: JSONObject) =
-        MovieInfo(o.optString("description"), strings(o.optJSONArray("director")), strings(o.optJSONArray("cast")))
+        MovieInfo(unescape(o.optString("description")), strings(o.optJSONArray("director")), strings(o.optJSONArray("cast")))
 }

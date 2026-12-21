@@ -31,7 +31,7 @@ class CinemetaClient(
         private const val GENRE_DEPTH = 700           // popular titles considered per genre
         private const val GENRE_DEPTH_COMBINED = 1500 // deeper when we also filter by a second genre
         private const val PER_YEAR = 50
-        private const val TMDB_PAGES = 15 // 300 most-voted -> best-rated 250
+        private const val TMDB_PAGES = 20 // per list: 400 most-voted + 400 best-rated -> mixed 500
 
         /** "148 min" -> 148, "2h 28min" -> 148. */
         fun parseRuntime(s: String?): Int {
@@ -80,11 +80,14 @@ class CinemetaClient(
             val started = System.currentTimeMillis()
             val source = ch.source.let { if (it is ChannelSource.Tmdb && !tmdb.enabled) it.fallback else it }
             if (source is ChannelSource.Tmdb) {
-                val futures = (1..TMDB_PAGES).map { p -> pages.submit<List<Movie>> { tmdb.discoverPage(source.query, p) } }
-                val popular = futures.flatMap { runCatching { it.get() }.getOrDefault(emptyList()) }
+                fun list(sort: String): List<Movie> =
+                    (1..TMDB_PAGES).map { p -> pages.submit<List<Movie>> { tmdb.discoverPage("${source.query}&$sort", p) } }
+                        .flatMap { runCatching { it.get() }.getOrDefault(emptyList()) }
+                val popular = list("sort_by=vote_count.desc")
+                val acclaimed = list("sort_by=vote_average.desc&vote_count.gte=${source.acclaimedMinVotes}")
                 // Runtimes aren't known yet (TMDB already filtered on them), so no Scheduler.eligible here.
-                val pool = Pool.build(popular)
-                L.i(TAG, "${ch.name}: TMDB ${popular.size} -> pool ${pool.size} in ${System.currentTimeMillis() - started} ms")
+                val pool = Pool.mix(popular, acclaimed)
+                L.i(TAG, "${ch.name}: TMDB ${popular.size} popular + ${acclaimed.size} acclaimed -> pool ${pool.size} in ${System.currentTimeMillis() - started} ms")
                 if (pool.isNotEmpty()) writeCache(cache, pool)
                 return pool
             }

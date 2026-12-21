@@ -5,10 +5,10 @@ schedule says is airing right now, joining mid-movie like real TV.
 
 | CH | Channel | Pool |
 |---|---|---|
-| 1 | Action | TMDB: 300 most-voted action films from 1980 on, best-rated 250 kept |
-| 2 | Romedy | TMDB: romance + comedy from 1980 on, same rule |
-| 3 | Classic | TMDB: released up to 1979, same rule |
-| 4 | Thriller & Mystery | TMDB: thriller or mystery from 1980 on, same rule |
+| 1 | Action | TMDB, from 1980 on: 500 films mixing the most-voted (rated 6.2+) with the best-rated (500+ votes) |
+| 2 | Romedy | TMDB: romance + comedy from 1980 on, same mix (300+ votes for the acclaimed half) |
+| 3 | Classic | TMDB: released up to 1979, same mix (300+ votes for the acclaimed half) |
+| 4 | Thriller & Mystery | TMDB: thriller or mystery from 1980 on, same mix |
 | 5 | IMDb Top 250 | bundled `assets/imdb_top250.json` (community snapshot, Nov 2022; rebuild with `python3 tools/build_top250.py`) |
 
 Without a TMDB token, channels 1–4 fall back to Cinemeta (Stremio's catalog), which gives weaker picks.
@@ -21,7 +21,7 @@ pool (TMDB / bundled list) ─► Scheduler ─► Torrentio ─► StreamPicker
 ExoPlayer ◄── http://127.0.0.1:<port>/<infoHash>/<fileIdx> ◄── StreamServer ◄─┘
 ```
 
-- **Schedule** (`schedule/Scheduler.kt`, `data/ScheduleRepository.kt`): each day starts at 06:00 local. Picks are weighted towards the best-rated titles (weight 1/(rank+25)), deterministic per channel and day, and skip the last 80 titles aired. Normally only the current and next slot are planned ahead; opening the Schedule plans up to 8 slots. Each new slot is planned as the previous one ends.
+- **Schedule** (`schedule/Scheduler.kt`, `data/ScheduleRepository.kt`): each day starts at 06:00 local. Picks are weighted towards the top of each pool (weight 1/(rank+75) on the mixed genre channels, so deeper finds come up often; 1/(rank+25) on IMDb Top 250), deterministic per channel and day, and skip the last 80 titles aired. Normally only the current and next slot are planned ahead; opening the Schedule plans up to 8 slots. Each new slot is planned as the previous one ends.
 - **Stream choice** (`schedule/StreamPicker.kt`): 720p or 1080p (equal), 0.4–3 GB, at least 30 seeders. Torrents with 100+ seeders come first, smallest file first; thinner swarms only after them, also smallest first. No CAM, AV1, remux, Dolby Vision or XviD; DTS/TrueHD go last. The top 3 are kept per slot as fallbacks.
 - **Torrents** (`torrent/`): works like Stremio's server. Data goes to disk, not RAM; the head and tail of the file load first, plus a band around the estimated live position (dropped if the guess turns out wrong); then a 32 MB window ahead of the playhead. The DHT state is saved, so later launches find peers sooner. Everything is deleted when the app leaves the screen.
 - **Subtitles**: the file's own English track if there is one; otherwise OpenSubtitles, matched by file hash.

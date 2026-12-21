@@ -107,4 +107,26 @@ class SchedulerTest {
         assertEquals(listOf(0, 1), pool.map { it.rank })
         assertEquals(2, Pool.build(movies, size = 2).size)
     }
+
+    @Test
+    fun mixAlternatesPopularAndAcclaimedWithoutDuplicates() {
+        fun m(id: String, rating: String) = Movie(id, id, "2000", 100, 0, rating, null)
+        val popular = listOf(m("p1", "7.0"), m("both", "8.0"), m("meh", "5.5"), m("p2", "6.5"))
+        val acclaimed = listOf(m("both", "8.0"), m("a1", "8.5"), m("a2", "8.2"))
+        val pool = Pool.mix(popular, acclaimed, size = 10)
+        // "meh" is popular but below 6.2; "both" appears once.
+        assertEquals(listOf("p1", "both", "p2", "a1", "a2"), pool.map { it.imdbId })
+        assertEquals(listOf(0, 1, 2, 3, 4), pool.map { it.rank })
+        assertEquals(3, Pool.mix(popular, acclaimed, size = 3).size)
+    }
+
+    @Test
+    fun higherVarietySpreadsPicksDeeper() {
+        val pool = (0 until 500).map { Movie("tt$it", "M$it", "2000", 100, it, "7.0", null) }
+        fun deepShare(variety: Double) =
+            (0 until 4000).count { (Scheduler.pick(pool, emptySet(), 7L, it, variety)?.rank ?: 0) >= 250 } / 4000.0
+        val narrow = deepShare(Scheduler.RANK_WEIGHT_OFFSET)
+        val wide = deepShare(75.0)
+        assertTrue("wide=$wide narrow=$narrow", wide > narrow + 0.05)
+    }
 }

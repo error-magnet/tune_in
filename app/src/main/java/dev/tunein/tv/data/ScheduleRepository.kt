@@ -102,7 +102,7 @@ class ScheduleRepository(
         var skips = 0
         while (st.entries.count { it.endMs > nowMs } < upcoming) {
             val exclude = st.recent.toHashSet().apply { st.entries.forEach { add(it.movie.imdbId) } }
-            val picked = Scheduler.pick(movies, exclude, st.seed, st.nextDraw++)
+            val picked = Scheduler.pick(movies, exclude, st.seed, st.nextDraw++, ch.variety)
             if (picked == null) {
                 st.recent.clear()
                 continue

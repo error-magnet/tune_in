@@ -56,10 +56,10 @@ object Scheduler {
      * Weighted random pick for draw number [draw] of a chain. Deterministic for a given
      * (seed, draw, candidates, exclude). Returns null if everything is excluded.
      */
-    fun pick(candidates: List<Movie>, exclude: Set<String>, seed: Long, draw: Int): Movie? {
+    fun pick(candidates: List<Movie>, exclude: Set<String>, seed: Long, draw: Int, variety: Double = RANK_WEIGHT_OFFSET): Movie? {
         val pool = candidates.filter { it.imdbId !in exclude }
         if (pool.isEmpty()) return null
-        val weights = DoubleArray(pool.size) { 1.0 / (pool[it].rank + RANK_WEIGHT_OFFSET) }
+        val weights = DoubleArray(pool.size) { 1.0 / (pool[it].rank + variety) }
         val total = weights.sum()
         var r = Random(seed * 6364136223846793005L + draw).nextDouble() * total
         for (i in pool.indices) {
