@@ -32,7 +32,9 @@ class ScheduleRepository(
     companion object {
         private const val TAG = "Schedule"
         /** Slots kept planned from "now": the one airing plus the next (enough to prefetch). */
-        private const val UPCOMING = 2
+        const val UPCOMING = 2
+        /** How far the Schedule screen looks ahead. */
+        const val UPCOMING_GUIDE = 8
         private const val KEEP_PAST_MS = 6L * 60 * 60 * 1000
         private const val RECENT_LIMIT = 80
         private const val MAX_SKIPS = 25
@@ -64,13 +66,12 @@ class ScheduleRepository(
         cinemeta.pool(ch)
     }
 
-    fun clearAll() {
-        memory.clear()
-        dir.listFiles()?.forEach { it.delete() }
-    }
-
     /** Returns the schedule, extended so it covers [nowMs] plus a few hours. */
-    suspend fun schedule(ch: ChannelConfig, nowMs: Long = System.currentTimeMillis()): List<ScheduleEntry> =
+    suspend fun schedule(
+        ch: ChannelConfig,
+        nowMs: Long = System.currentTimeMillis(),
+        upcoming: Int = UPCOMING,
+    ): List<ScheduleEntry> =
         withContext(Dispatchers.IO) {
             locks.getOrPut(ch.number) { Mutex() }.withLock {
                 var st = memory[ch.number] ?: load(ch.number)
@@ -86,7 +87,7 @@ class ScheduleRepository(
                         recent = if (st?.genre == ch.key) st.recent else ArrayDeque(),
                     )
                 }
-                extend(st, ch, nowMs)
+                extend(st, ch, nowMs, upcoming)
                 st.entries.removeAll { it.endMs < nowMs - KEEP_PAST_MS }
                 memory[ch.number] = st
                 save(ch.number, st)
@@ -94,12 +95,12 @@ class ScheduleRepository(
             }
         }
 
-    private fun extend(st: State, ch: ChannelConfig, nowMs: Long) {
+    private fun extend(st: State, ch: ChannelConfig, nowMs: Long, upcoming: Int) {
         val movies = cinemeta.pool(ch)
         require(movies.isNotEmpty()) { "No movies found for ${ch.name}" }
         var cursor = st.entries.lastOrNull()?.endMs ?: st.chainStart
         var skips = 0
-        while (st.entries.count { it.endMs > nowMs } < UPCOMING) {
+        while (st.entries.count { it.endMs > nowMs } < upcoming) {
             val exclude = st.recent.toHashSet().apply { st.entries.forEach { add(it.movie.imdbId) } }
             val picked = Scheduler.pick(movies, exclude, st.seed, st.nextDraw++)
             if (picked == null) {

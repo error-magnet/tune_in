@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Row for the channel you're watching / the slot on now: a thin amber edge on the left. -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_focused="true">
+        <layer-list>
+            <item><shape><solid android:color="#F2F4F4F6" /><corners android:radius="3dp" /></shape></item>
+            <item android:gravity="left" android:width="4dp">
+                <shape><solid android:color="#FFFFB300" /><corners android:topLeftRadius="3dp" android:bottomLeftRadius="3dp" /></shape>
+            </item>
+        </layer-list>
+    </item>
+    <item>
+        <layer-list>
+            <item><shape><solid android:color="#0FFFFFFF" /></shape></item>
+            <item android:gravity="left" android:width="4dp"><shape><solid android:color="#FFFFB300" /></shape></item>
+            <item android:gravity="bottom" android:height="1dp"><shape><solid android:color="#1AFFFFFF" /></shape></item>
+        </layer-list>
+    </item>
+</selector>

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Guide backdrop: deep charcoal glass, the film faintly visible behind it. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <gradient android:angle="270" android:centerColor="#E00B0D12" android:endColor="#F00B0D12" android:startColor="#F20B0D12" />
+</shape>

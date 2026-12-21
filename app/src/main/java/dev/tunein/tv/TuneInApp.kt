@@ -3,6 +3,7 @@ package dev.tunein.tv
 import android.app.Application
 import android.content.Context
 import dev.tunein.tv.data.CinemetaClient
+import dev.tunein.tv.data.MetaClient
 import dev.tunein.tv.data.ScheduleRepository
 import dev.tunein.tv.data.SubtitlesClient
 import dev.tunein.tv.data.TmdbClient
@@ -21,6 +22,7 @@ class TuneInApp : Application() {
     lateinit var repo: ScheduleRepository; private set
     lateinit var engine: TorrentEngine; private set
     lateinit var server: StreamServer; private set
+    lateinit var meta: MetaClient; private set
     val subtitles = SubtitlesClient()
 
     /** Engine start/stop run here, one at a time and in order (stop from onStop, start from onStart). */
@@ -44,6 +46,7 @@ class TuneInApp : Application() {
         L.i("TuneIn", "---- app start ----")
         engine = TorrentEngine(File(cacheDir, "torrents"), File(filesDir, "session.state"))
         server = StreamServer(engine)
+        meta = MetaClient(File(filesDir, "meta"))
         repo = ScheduleRepository(
             dir = File(filesDir, "schedules"),
             cinemeta = CinemetaClient(File(cacheDir, "catalog"), TmdbClient(BuildConfig.TMDB_TOKEN, File(filesDir, "tmdb"))) { name -> assets.open(name).bufferedReader().use { it.readText() } },

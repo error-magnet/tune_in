@@ -1,6 +1,8 @@
 package dev.tunein.tv.ui
 
 import android.graphics.Color
+import android.media.AudioManager
+import android.media.audiofx.LoudnessEnhancer
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
@@ -10,9 +12,9 @@ import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
-import androidx.activity.OnBackPressedCallback
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -30,6 +32,7 @@ import androidx.media3.ui.PlayerView
 import dev.tunein.tv.L
 import dev.tunein.tv.R
 import dev.tunein.tv.TuneInApp
+import dev.tunein.tv.data.ScheduleRepository
 import dev.tunein.tv.schedule.ChannelConfig
 import dev.tunein.tv.schedule.Channels
 import dev.tunein.tv.schedule.ScheduleEntry
@@ -38,6 +41,8 @@ import dev.tunein.tv.torrent.TorrentStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -50,15 +55,17 @@ import java.util.Locale
  * The whole TV experience: open the app and you land on the last channel, mid-movie,
  * exactly where the schedule says we are right now.
  *
- * Remote: up / down / OK show the on-screen panel (now playing, channels, subtitles);
- * left / right move between its buttons; down or Back hides it. CH+/CH− and 1–5 change channel.
+ * Remote: up / down / OK show the on-screen panel (now playing + Channels / Schedule / Subtitles);
+ * left / right move between its buttons; down or Back hides it. Channels and Schedule open a
+ * side sheet (up / down to browse, Back to return). CH+/CH− and 1–5 change channel.
  */
 class MainActivity : ComponentActivity() {
     companion object {
         private const val TAG = "TuneIn"
         private const val PREFETCH_BEFORE_END_MS = 10 * 60_000L
         private const val STALL_FAILOVER_MS = 60_000L
-        private const val OSD_MS = 8_000L
+        private const val OSD_MS = 10_000L
+        private const val LOUDNESS_GAIN_MB = 600 // +6 dB: stereo downmixes of 5.1 tracks come out quiet
         private const val EXT_SUB_LABEL = "English (OpenSubtitles)"
     }
 
@@ -72,15 +79,38 @@ class MainActivity : ComponentActivity() {
     private lateinit var tuningTitle: TextView
     private lateinit var tuningStatus: TextView
     private lateinit var tuningSpinner: ProgressBar
+    private lateinit var tuningDetail: TextView
     private lateinit var osd: View
     private lateinit var osdChannel: TextView
     private lateinit var osdTitle: TextView
     private lateinit var osdTime: TextView
     private lateinit var osdProgress: ProgressBar
     private lateinit var osdNext: TextView
-    private lateinit var osdStatus: TextView
-    private val channelButtons = mutableListOf<Button>()
+    private lateinit var osdDesc: TextView
+    private lateinit var osdCrew: TextView
+    private lateinit var channelsButton: Button
+    private lateinit var scheduleButton: Button
     private lateinit var subsButton: Button
+    private lateinit var sheet: View
+    private lateinit var sheetTitle: TextView
+    private lateinit var sheetHint: TextView
+    private lateinit var sheetScroll: ScrollView
+    private lateinit var sheetList: LinearLayout
+    private lateinit var sheetCols: LinearLayout
+    private lateinit var sheetClock: TextView
+    private lateinit var sheetDetail: View
+    private lateinit var detailTitle: TextView
+    private lateinit var detailMeta: TextView
+    private lateinit var detailDesc: TextView
+    private lateinit var detailCrew: TextView
+    private var sheetMode = Sheet.NONE
+    private var okArmed = false // OK must be pressed *inside* the guide before a row acts
+    private var sheetJob: Job? = null
+    private var loudness: LoudnessEnhancer? = null
+    private var smoothRate = 0.0
+    private var hasPlayed = false
+
+    private enum class Sheet { NONE, CHANNELS, SCHEDULE }
 
     private var channelIdx = 0
     private var entries: List<ScheduleEntry> = emptyList()
@@ -99,6 +129,7 @@ class MainActivity : ComponentActivity() {
     private var tuneJob: Job? = null
     private var tickJob: Job? = null
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private val qualityRe = Regex("""(2160p|1080p|720p)""")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -109,13 +140,27 @@ class MainActivity : ComponentActivity() {
         tuningTitle = findViewById(R.id.tuningTitle)
         tuningStatus = findViewById(R.id.tuningStatus)
         tuningSpinner = findViewById(R.id.tuningSpinner)
+        tuningDetail = findViewById(R.id.tuningDetail)
         osd = findViewById(R.id.osd)
         osdChannel = findViewById(R.id.osdChannel)
         osdTitle = findViewById(R.id.osdTitle)
         osdTime = findViewById(R.id.osdTime)
         osdProgress = findViewById(R.id.osdProgress)
         osdNext = findViewById(R.id.osdNext)
-        osdStatus = findViewById(R.id.osdStatus)
+        osdDesc = findViewById(R.id.osdDesc)
+        osdCrew = findViewById(R.id.osdCrew)
+        sheet = findViewById(R.id.sheet)
+        sheetTitle = findViewById(R.id.sheetTitle)
+        sheetHint = findViewById(R.id.sheetHint)
+        sheetScroll = findViewById(R.id.sheetScroll)
+        sheetList = findViewById(R.id.sheetList)
+        sheetCols = findViewById(R.id.sheetCols)
+        sheetClock = findViewById(R.id.sheetClock)
+        sheetDetail = findViewById(R.id.sheetDetail)
+        detailTitle = findViewById(R.id.detailTitle)
+        detailMeta = findViewById(R.id.detailMeta)
+        detailDesc = findViewById(R.id.detailDesc)
+        detailCrew = findViewById(R.id.detailCrew)
         buildControls(findViewById(R.id.osdControls))
 
         // Small buffers: ~15–40 s of video in RAM is plenty; the torrent itself lives on disk.
@@ -139,18 +184,18 @@ class MainActivity : ComponentActivity() {
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !app.subtitlesOn)
             .build()
         player.addListener(playerListener)
+        // Our own audio session so we can attach a loudness boost (it has a built-in limiter).
+        val sessionId = (getSystemService(AUDIO_SERVICE) as AudioManager).generateAudioSessionId()
+        player.audioSessionId = sessionId
+        loudness = runCatching {
+            LoudnessEnhancer(sessionId).apply { setTargetGain(LOUDNESS_GAIN_MB); enabled = true }
+        }.onFailure { L.w(TAG, "no loudness enhancer", it) }.getOrNull()
         playerView.player = player
         playerView.subtitleView?.apply {
             setApplyEmbeddedStyles(false)
             setFractionalTextSize(0.055f)
             setStyle(CaptionStyleCompat(Color.WHITE, Color.TRANSPARENT, Color.TRANSPARENT, CaptionStyleCompat.EDGE_TYPE_OUTLINE, Color.BLACK, null))
         }
-
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (osd.visibility == View.VISIBLE) hideOsd() else finish()
-            }
-        })
     }
 
     override fun onStart() {
@@ -172,6 +217,7 @@ class MainActivity : ComponentActivity() {
         startJob?.cancel()
         tuneJob?.cancel()
         tickJob?.cancel()
+        sheetJob?.cancel()
         player.stop()
         player.clearMediaItems()
         stream = null
@@ -180,6 +226,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        loudness?.release()
         player.release()
         super.onDestroy()
     }
@@ -208,9 +255,11 @@ class MainActivity : ComponentActivity() {
         stream = null
         offAir = false
         bufferingSince = 0
+        hasPlayed = false
+        smoothRate = 0.0
         tuneStartedAt = System.currentTimeMillis()
         val ch = channel()
-        showCard(channelLabel(), "", "Checking the schedule…")
+        showCard(channelLabel(), "", "Tuning in…")
         tuneJob = lifecycleScope.launch {
             try {
                 entries = app.repo.schedule(ch)
@@ -247,7 +296,9 @@ class MainActivity : ComponentActivity() {
         extSubUrl = null
         val opt = e.streams[si]
         val title = movieTitle(e)
-        showCard(channelLabel(), title, "Finding peers…")
+        showCard(channelLabel(), title, "Tuning in…")
+        tuningSpinner.progress = 0
+        loadInfo(e)
         L.i(TAG, "tuning ${e.movie.name} via ${opt.title} (${opt.seeders} seeders, ${opt.sizeBytes / 1_048_576} MB)")
         val s = app.engine.open(opt.infoHash, opt.fileIdx)
         stream = s
@@ -266,7 +317,6 @@ class MainActivity : ComponentActivity() {
         }
         val url = withContext(Dispatchers.IO) { app.server.url(s) }
         val liveOffset = (System.currentTimeMillis() - e.startMs).coerceAtLeast(0)
-        showCard(channelLabel(), title, "Joining at ${formatDuration(liveOffset)}…")
         // Play straight away; subtitles are looked up in parallel and only attached if the file
         // turns out to have no English track of its own.
         val item = MediaItem.fromUri(url)
@@ -350,6 +400,7 @@ class MainActivity : ComponentActivity() {
                         L.i(TAG, "playing ${System.currentTimeMillis() - tuneStartedAt} ms after tune")
                     }
                     bufferingSince = 0
+                    hasPlayed = true
                     tuning.visibility = View.GONE
                     if (!warmedOthers) warmOtherChannels()
                 }
@@ -426,15 +477,14 @@ class MainActivity : ComponentActivity() {
         }
 
         val s = stream
-        if (tuning.visibility == View.VISIBLE && !offAir && player.playbackState != Player.STATE_ENDED && s?.isReady == true) {
-            val st = s.stats()
-            if ((now - tuneStartedAt) / 1000 % 5 == 0L) L.i(TAG, "tuning +${(now - tuneStartedAt) / 1000}s: ${st.peers} peers, ${st.downloadRate / 1024} KB/s, ${st.downloadedBytes / 1_048_576} MB downloaded")
-            tuningStatus.text = "${st.peers} peers · ${speed(st.downloadRate)} · ${st.downloadedBytes / 1_048_576} MB downloaded"
+        if (tuning.visibility == View.VISIBLE && !offAir && player.playbackState != Player.STATE_ENDED && s != null) {
+            showProgress(s, now)
         }
 
         if (osd.visibility == View.VISIBLE) {
             if (now > osdUntil) hideOsd() else updateOsd()
         }
+        if (sheetMode != Sheet.NONE) sheetClock.text = timeFmt.format(Date(now))
     }
 
     private fun prefetchNext(current: ScheduleEntry) {
@@ -454,8 +504,50 @@ class MainActivity : ComponentActivity() {
         tuningChannel.text = channel
         tuningTitle.text = title
         tuningStatus.text = status
-        tuningSpinner.visibility = if (spinner) View.VISIBLE else View.INVISIBLE
+        tuningDetail.text = ""
+        tuningSpinner.isIndeterminate = true
+        tuningSpinner.visibility = if (spinner) View.VISIBLE else View.GONE
         tuning.visibility = View.VISIBLE
+    }
+
+    /**
+     * One bar for the whole start-up, driven by the torrent's real piece state. Behind it:
+     * find sources (0–15 %), read the file's header and index (15–70 %), then fetch the first
+     * pieces at the live position (70–100 %). The viewer just sees "Tuning in" and a time estimate.
+     */
+    private fun showProgress(s: TorrentStream, now: Long) {
+        val su = s.startup()
+        smoothRate = if (smoothRate == 0.0) su.rate.toDouble() else smoothRate * 0.7 + su.rate * 0.3
+        val secs = (now - tuneStartedAt) / 1000
+        if (secs % 5 == 0L) L.i(TAG, "tuning +${secs}s: stage ${su.stage} ${su.haveBytes / 1_048_576}/${su.needBytes / 1_048_576} MB, ${su.peers} peers, ${su.rate / 1024} KB/s")
+        tuningSpinner.visibility = View.VISIBLE
+        if (hasPlayed) { // stalled mid-movie
+            tuningStatus.text = "Buffering…"
+            tuningSpinner.isIndeterminate = true
+            tuningDetail.text = ""
+            return
+        }
+        tuningStatus.text = "Tuning in…"
+        val part = if (su.needBytes > 0) su.haveBytes.toFloat() / su.needBytes else 0f
+        val overall = when (su.stage) {
+            1 -> 0.05f + if (su.peers > 0) 0.08f else 0f
+            2 -> 0.15f + 0.55f * part
+            else -> 0.70f + 0.30f * part
+        }
+        tuningSpinner.isIndeterminate = false
+        tuningSpinner.progress = maxOf(tuningSpinner.progress, (overall * 1000).toInt()) // never goes backwards
+        val remaining = (su.needBytes - su.haveBytes).coerceAtLeast(0) + if (su.stage < 3) 3L * 1_048_576 else 0L
+        tuningDetail.text = when {
+            su.stage == 1 -> "Connecting…"
+            smoothRate < 30_000 -> "Slow connection, hang on…"
+            else -> eta(remaining / smoothRate)
+        }
+    }
+
+    private fun eta(seconds: Double): String = when {
+        seconds < 5 -> "Almost there"
+        seconds < 60 -> "About ${((seconds / 5).toInt() + 1) * 5} s"
+        else -> "About ${(seconds / 60).toInt() + 1} min"
     }
 
     private fun dp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
@@ -463,26 +555,21 @@ class MainActivity : ComponentActivity() {
     private fun controlButton(text: String) = Button(this).apply {
         this.text = text
         isAllCaps = false
-        setTextColor(Color.WHITE)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        setTextColor(buttonText)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         setBackgroundResource(R.drawable.button_bg)
         minWidth = 0
         minimumWidth = 0
         minHeight = 0
         minimumHeight = 0
-        setPadding(dp(16), dp(8), dp(16), dp(8))
+        setPadding(dp(16), dp(7), dp(16), dp(7))
         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             .apply { marginEnd = dp(10) }
     }
 
     private fun buildControls(row: LinearLayout) {
-        channels.forEachIndexed { i, ch ->
-            val b = controlButton("${ch.number}  ${ch.shortName}")
-            b.setOnClickListener { setChannel(i) }
-            channelButtons += b
-            row.addView(b)
-        }
-        row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) // pushes subtitles to the right
+        channelsButton = controlButton("Channels").also { b -> b.setOnClickListener { openSheet(Sheet.CHANNELS) } }
+        scheduleButton = controlButton("Schedule").also { b -> b.setOnClickListener { openSheet(Sheet.SCHEDULE) } }
         subsButton = controlButton("")
         subsButton.setOnClickListener {
             app.subtitlesOn = !app.subtitlesOn
@@ -491,35 +578,37 @@ class MainActivity : ComponentActivity() {
                 .build()
             refreshControls()
         }
-        (subsButton.layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+        row.addView(channelsButton)
+        row.addView(scheduleButton)
         row.addView(subsButton)
+        row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        osdStatus = TextView(this).apply {
+            setTextColor(0x99FFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        }
+        row.addView(osdStatus)
     }
 
-    /** Focused: dark text on the orange highlight. Current channel (unfocused): orange text. */
+    private lateinit var osdStatus: TextView
+
+    /** Focused: dark text on the orange highlight. */
     private val buttonText by lazy {
         android.content.res.ColorStateList(
-            arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf(android.R.attr.state_selected), intArrayOf()),
-            intArrayOf(0xFF111111.toInt(), getColor(R.color.accent), Color.WHITE),
+            arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()),
+            intArrayOf(0xFF111111.toInt(), Color.WHITE),
         )
     }
 
     private fun refreshControls() {
-        channelButtons.forEachIndexed { i, b ->
-            val current = i == channelIdx
-            b.isSelected = current
-            b.setTextColor(buttonText)
-            b.setTypeface(null, if (current) Typeface.BOLD else Typeface.NORMAL)
-        }
-        if (::subsButton.isInitialized) subsButton.setTextColor(buttonText)
         if (::subsButton.isInitialized) subsButton.text = if (app.subtitlesOn) "Subtitles: On" else "Subtitles: Off"
     }
 
-    private fun showOsd() {
+    private fun showOsd(focus: View? = null) {
         osdUntil = System.currentTimeMillis() + OSD_MS
         refreshControls()
         updateOsd()
         osd.visibility = View.VISIBLE
-        channelButtons[channelIdx].requestFocus()
+        (focus ?: channelsButton).requestFocus()
     }
 
     private fun hideOsd() {
@@ -531,14 +620,16 @@ class MainActivity : ComponentActivity() {
         osdChannel.text = channelLabel()
         val s = stream
         osdStatus.text = if (s?.isReady == true) {
-            val st = s.stats()
-            "${st.peers} peers · ${speed(st.downloadRate)}" +
-                (e?.streams?.getOrNull(streamIdx)?.let { " · ${it.sizeBytes / 1_048_576} MB file" } ?: "")
+            val opt = e?.streams?.getOrNull(streamIdx)
+            val q = opt?.title?.let { qualityRe.find(it)?.value } ?: ""
+            q
         } else ""
         if (e == null) {
             osdTitle.text = "Tuning…"
             osdTime.text = ""
             osdNext.text = ""
+            osdDesc.text = ""
+            osdCrew.text = ""
             osdProgress.progress = 0
             return
         }
@@ -548,11 +639,303 @@ class MainActivity : ComponentActivity() {
             (e.movie.rating?.let { "   ★ $it" } ?: "") +
             "   ${formatDuration(e.endMs - now)} left"
         osdProgress.progress = (((now - e.startMs).toDouble() / (e.endMs - e.startMs)) * 1000).toInt()
-        osdNext.text = Scheduler.nextAfter(entries, e)?.let { "Next: ${movieTitle(it)} at ${timeFmt.format(Date(it.startMs))}" } ?: ""
+        val info = app.meta.cached(e.movie.imdbId)
+        osdDesc.text = info?.description ?: ""
+        osdCrew.text = info?.crew() ?: ""
+        osdNext.text = Scheduler.nextAfter(entries, e)?.let { "Next  ${timeFmt.format(Date(it.startMs))}  ${movieTitle(it)}" } ?: ""
     }
 
-    private fun speed(bytesPerSec: Int) =
-        if (bytesPerSec >= 1_048_576) "%.1f MB/s".format(bytesPerSec / 1_048_576.0) else "${bytesPerSec / 1024} KB/s"
+    /** Fetch description and crew for [e] (and the next film) in the background. */
+    private fun loadInfo(e: ScheduleEntry) {
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                app.meta.get(e.movie.imdbId)
+                Scheduler.nextAfter(entries, e)?.let { app.meta.get(it.movie.imdbId) }
+            }
+            if (osd.visibility == View.VISIBLE) updateOsd()
+        }
+    }
+
+    // ---- Channels / Schedule guide ----------------------------------------------------------
+    //
+    // A TV-guide style table: one row per channel (or slot), the focused row inverts to white,
+    // and a single detail strip at the bottom describes whatever row has focus.
+
+    private fun openSheet(mode: Sheet) {
+        hideOsd()
+        sheetMode = mode
+        okArmed = false
+        tuning.alpha = 0f
+        sheet.visibility = View.VISIBLE
+        sheetScroll.scrollTo(0, 0)
+        renderSheet(focusIdx = if (mode == Sheet.CHANNELS) channelIdx else 0)
+        sheetJob?.cancel()
+        sheetJob = lifecycleScope.launch {
+            if (mode == Sheet.CHANNELS) loadChannels() else loadSchedule()
+        }
+    }
+
+    private fun closeSheet(backToOsd: Boolean) {
+        val mode = sheetMode
+        sheetJob?.cancel()
+        sheetMode = Sheet.NONE
+        sheet.visibility = View.GONE
+        tuning.alpha = 1f
+        sheetList.removeAllViews()
+        if (backToOsd) showOsd(if (mode == Sheet.SCHEDULE) scheduleButton else channelsButton)
+    }
+
+    /** Re-draw the table, keeping focus on the same row. */
+    private fun renderSheet(focusIdx: Int? = null) {
+        val keep = focusIdx ?: (0 until sheetList.childCount).firstOrNull { sheetList.getChildAt(it).hasFocus() } ?: 0
+        sheetList.removeAllViews()
+        sheetCols.removeAllViews()
+        when (sheetMode) {
+            Sheet.CHANNELS -> renderChannels()
+            Sheet.SCHEDULE -> renderSchedule()
+            Sheet.NONE -> return
+        }
+        sheetClock.text = timeFmt.format(Date())
+        val row = sheetList.getChildAt(keep.coerceIn(0, maxOf(0, sheetList.childCount - 1)))
+        row?.requestFocus()
+        (row?.tag as? ScheduleEntry).let { showDetail(it) }
+    }
+
+    private fun renderChannels() {
+        sheetTitle.text = "CHANNELS"
+        sheetHint.text = "OK  watch      BACK  close"
+        sheetCols.addView(colHeader("CH", dp(150)))
+        sheetCols.addView(colHeader("ON NOW", 0, 1.25f))
+        sheetCols.addView(colHeader("NEXT", 0, 1f))
+        val now = System.currentTimeMillis()
+        channels.forEachIndexed { i, ch ->
+            val list = if (i == channelIdx && entries.isNotEmpty()) entries else app.repo.cached(ch)
+            val cur = Scheduler.entryAt(list, now)
+            val next = cur?.let { Scheduler.nextAfter(list, it) }
+            val row = guideRow(current = i == channelIdx)
+            row.tag = cur
+
+            // Channel: big light number + name.
+            row.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(dp(150), LinearLayout.LayoutParams.WRAP_CONTENT)
+                addView(cell("%02d".format(ch.number), 24f, font = "sans-serif-light", colors = rowText).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(42), LinearLayout.LayoutParams.WRAP_CONTENT)
+                })
+                addView(cell(ch.shortName.uppercase(), 11f, font = "sans-serif-condensed", colors = rowDim, spacing = 0.08f, maxLines = 2))
+            })
+            // Now: title + live progress.
+            row.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f).apply { marginEnd = dp(20) }
+                if (cur == null) {
+                    addView(cell("Loading…", 15f, colors = rowDim))
+                } else {
+                    addView(cell(cur.movie.name, 16f, font = "sans-serif-medium", colors = rowText))
+                    addView(liveBar((now - cur.startMs).toFloat() / (cur.endMs - cur.startMs)))
+                }
+            })
+            // Next: time + title.
+            row.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                if (next != null) {
+                    addView(cell(timeFmt.format(Date(next.startMs)), 13f, font = "sans-serif-light", colors = rowDim).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(52), LinearLayout.LayoutParams.WRAP_CONTENT)
+                    })
+                    addView(cell(next.movie.name, 14f, colors = rowText2))
+                }
+            })
+            row.setOnClickListener {
+                closeSheet(backToOsd = false)
+                setChannel(i)
+            }
+            sheetList.addView(row.inheritFocusState())
+        }
+    }
+
+    private fun renderSchedule() {
+        val ch = channel()
+        sheetTitle.text = "%02d  ·  %s".format(ch.number, ch.name.uppercase())
+        sheetHint.text = "BACK  close"
+        sheetCols.addView(colHeader("TIME", dp(150)))
+        sheetCols.addView(colHeader("TITLE", 0, 1f))
+        sheetCols.addView(colHeader("RATING", dp(80)))
+        sheetCols.addView(colHeader("LENGTH", dp(80)))
+        val now = System.currentTimeMillis()
+        val upcoming = entries.filter { it.endMs > now }
+        for (e in upcoming) {
+            val onNow = e.contains(now)
+            val row = guideRow(current = onNow)
+            row.tag = e
+            row.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(dp(150), LinearLayout.LayoutParams.WRAP_CONTENT)
+                addView(cell(timeFmt.format(Date(e.startMs)), 20f, font = "sans-serif-light", colors = rowText))
+                if (onNow) addView(cell("ON NOW", 10f, font = "sans-serif-condensed", colors = rowAccent, spacing = 0.15f, bold = true))
+            })
+            row.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(16) }
+                addView(cell(e.movie.name + (e.movie.year?.let { "  ($it)" } ?: ""), 16f, font = "sans-serif-medium", colors = rowText))
+                if (onNow) addView(liveBar((now - e.startMs).toFloat() / (e.endMs - e.startMs)))
+            })
+            row.addView(cell(e.movie.rating?.let { "★ $it" } ?: "–", 14f, colors = rowText2).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(80), LinearLayout.LayoutParams.WRAP_CONTENT)
+            })
+            row.addView(cell(if (e.movie.runtimeMin > 0) "${e.movie.runtimeMin} min" else "–", 14f, colors = rowText2).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(80), LinearLayout.LayoutParams.WRAP_CONTENT)
+            })
+            sheetList.addView(row.inheritFocusState())
+        }
+        if (upcoming.size < ScheduleRepository.UPCOMING_GUIDE && sheetJob?.isActive != false) {
+            sheetList.addView(cell("Planning more of the line-up…", 13f, colors = rowDim).apply { setPadding(dp(16), dp(14), 0, 0) })
+        }
+    }
+
+    /** Bottom strip: title, facts, synopsis and crew for the focused row. */
+    private fun showDetail(e: ScheduleEntry?) {
+        if (e == null) {
+            sheetDetail.visibility = View.INVISIBLE
+            return
+        }
+        sheetDetail.visibility = View.VISIBLE
+        val m = e.movie
+        detailTitle.text = m.name
+        detailMeta.text = listOfNotNull(
+            "${timeFmt.format(Date(e.startMs))} – ${timeFmt.format(Date(e.endMs))}",
+            m.year,
+            m.runtimeMin.takeIf { it > 0 }?.let { "$it min" },
+            m.rating?.let { "★ $it" },
+            m.genres.take(2).takeIf { it.isNotEmpty() }?.joinToString(" / "),
+        ).joinToString("    ")
+        val info = app.meta.cached(m.imdbId)
+        detailDesc.text = info?.description ?: ""
+        detailCrew.text = info?.crew() ?: ""
+    }
+
+    /** Make sure every channel knows what's on now, then fetch descriptions. */
+    private suspend fun loadChannels() {
+        val now = System.currentTimeMillis()
+        coroutineScopeIO {
+            channels.map { ch ->
+                async {
+                    val list = runCatching {
+                        val cached = app.repo.cached(ch)
+                        if (Scheduler.entryAt(cached, now) != null) cached else app.repo.schedule(ch)
+                    }.getOrDefault(emptyList())
+                    Scheduler.entryAt(list, now)?.let { app.meta.get(it.movie.imdbId) }
+                }
+            }.awaitAll()
+        }
+        if (sheetMode == Sheet.CHANNELS) renderSheet()
+    }
+
+    /** Plan further ahead for the guide, fetching descriptions as we go. */
+    private suspend fun loadSchedule() {
+        val ch = channel()
+        coroutineScopeIO {
+            entries.filter { it.endMs > System.currentTimeMillis() }.map { async { app.meta.get(it.movie.imdbId) } }.awaitAll()
+        }
+        if (sheetMode == Sheet.SCHEDULE) renderSheet()
+        val longer = runCatching { app.repo.schedule(ch, upcoming = ScheduleRepository.UPCOMING_GUIDE) }
+            .onFailure { L.w(TAG, "guide extend failed", it) }.getOrNull()
+        if (longer != null && ch == channel()) entries = longer
+        coroutineScopeIO {
+            entries.filter { it.endMs > System.currentTimeMillis() }.map { async { app.meta.get(it.movie.imdbId) } }.awaitAll()
+        }
+        sheetJob = null
+        if (sheetMode == Sheet.SCHEDULE) renderSheet()
+    }
+
+    private suspend fun <T> coroutineScopeIO(block: suspend kotlinx.coroutines.CoroutineScope.() -> T): T =
+        withContext(Dispatchers.IO) { block() }
+
+    // Row text colours invert when the row has focus (white bar, dark text).
+    private fun states(focused: Int, normal: Int) = android.content.res.ColorStateList(
+        arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()), intArrayOf(focused, normal),
+    )
+    private val rowText by lazy { states(0xFF0B0D12.toInt(), 0xFFF2F2F2.toInt()) }
+    private val rowText2 by lazy { states(0xFF2A2D35.toInt(), 0xCCFFFFFF.toInt()) }
+    private val rowDim by lazy { states(0xFF4A4E58.toInt(), 0x8CFFFFFF.toInt()) }
+    private val rowAccent by lazy { states(0xFFB36B00.toInt(), getColor(R.color.accent)) }
+
+    private fun guideRow(current: Boolean) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = android.view.Gravity.CENTER_VERTICAL
+        isFocusable = true
+        isClickable = true
+        setBackgroundResource(if (current) R.drawable.row_current_bg else R.drawable.row_bg)
+        setPadding(dp(16), dp(10), dp(16), dp(10))
+        minimumHeight = dp(58)
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        onFocusChangeListener = View.OnFocusChangeListener { v, has -> if (has) showDetail(v.tag as? ScheduleEntry) }
+    }
+
+    private fun colHeader(text: String, width: Int, weight: Float = 0f) = TextView(this).apply {
+        this.text = text
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+        typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+        letterSpacing = 0.18f
+        setTextColor(0x73FFFFFF)
+        layoutParams = LinearLayout.LayoutParams(width, LinearLayout.LayoutParams.WRAP_CONTENT, weight)
+    }
+
+    private fun cell(
+        text: String,
+        sizeSp: Float,
+        font: String = "sans-serif",
+        colors: android.content.res.ColorStateList = rowText,
+        spacing: Float = 0f,
+        bold: Boolean = false,
+        maxLines: Int = 1,
+    ) = TextView(this).apply {
+        this.text = text
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+        typeface = Typeface.create(font, if (bold) Typeface.BOLD else Typeface.NORMAL)
+        letterSpacing = spacing
+        setTextColor(colors)
+        isDuplicateParentStateEnabled = true
+        this.maxLines = maxLines
+        ellipsize = android.text.TextUtils.TruncateAt.END
+    }
+
+    /** Every view inside a row follows the row's focused state (so text inverts on the white bar). */
+    private fun <T : android.view.ViewGroup> T.inheritFocusState(): T {
+        // A parent only forwards its state to children that were flagged *before* being added,
+        // so detach, flag and re-attach each one.
+        fun walk(g: android.view.ViewGroup) {
+            for (i in 0 until g.childCount) {
+                val c = g.getChildAt(i)
+                if (c is android.view.ViewGroup) walk(c)
+                val lp = c.layoutParams
+                g.removeViewAt(i)
+                c.isDuplicateParentStateEnabled = true
+                g.addView(c, i, lp)
+            }
+        }
+        walk(this)
+        refreshDrawableState()
+        return this
+    }
+
+    /** Thin live-progress line under the title. */
+    private fun liveBar(fraction: Float) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3)).apply { topMargin = dp(6) }
+        val f = fraction.coerceIn(0f, 1f)
+        addView(View(context).apply {
+            setBackgroundResource(R.drawable.live_fill)
+            isDuplicateParentStateEnabled = true
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, f))
+        addView(View(context).apply {
+            setBackgroundResource(R.drawable.live_track)
+            isDuplicateParentStateEnabled = true
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f - f))
+        isDuplicateParentStateEnabled = true
+    }
 
     private fun movieTitle(e: ScheduleEntry) = e.movie.name + (e.movie.year?.let { " ($it)" } ?: "")
 
@@ -586,6 +969,33 @@ class MainActivity : ComponentActivity() {
                 if (down && idx < channels.size) setChannel(idx)
                 return true
             }
+        }
+        // Back is handled here (on key-down, swallowing the key-up) so it behaves the same on every TV.
+        if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
+            if (!down) return true
+            when {
+                sheetMode != Sheet.NONE -> closeSheet(backToOsd = true)
+                osd.visibility == View.VISIBLE -> hideOsd()
+                else -> finish()
+            }
+            swallowUp = code
+            return true
+        }
+        if (sheetMode != Sheet.NONE) {
+            // The guide is a single column: left/right would only jump focus somewhere odd.
+            if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) return true
+            if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+                // Only a full press made inside the guide picks a row (never the release of the
+                // press that opened it).
+                if (down) {
+                    if (event.repeatCount == 0) okArmed = true
+                } else if (okArmed) {
+                    okArmed = false
+                    (0 until sheetList.childCount).map { sheetList.getChildAt(it) }.firstOrNull { it.hasFocus() }?.performClick()
+                }
+                return true
+            }
+            return super.dispatchKeyEvent(event) // up/down browse
         }
         if (code !in osdKeys) return super.dispatchKeyEvent(event)
         if (osd.visibility != View.VISIBLE) {

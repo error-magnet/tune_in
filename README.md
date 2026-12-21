@@ -21,18 +21,23 @@ pool (TMDB / bundled list) ─► Scheduler ─► Torrentio ─► StreamPicker
 ExoPlayer ◄── http://127.0.0.1:<port>/<infoHash>/<fileIdx> ◄── StreamServer ◄─┘
 ```
 
-- **Schedule** (`schedule/Scheduler.kt`, `data/ScheduleRepository.kt`): each day starts at 06:00 local. Picks are weighted towards the best-rated titles (weight 1/(rank+25)), deterministic per channel and day, and skip the last 80 titles aired. Only the current and next slot are planned ahead; each new slot is planned as the previous one ends.
+- **Schedule** (`schedule/Scheduler.kt`, `data/ScheduleRepository.kt`): each day starts at 06:00 local. Picks are weighted towards the best-rated titles (weight 1/(rank+25)), deterministic per channel and day, and skip the last 80 titles aired. Normally only the current and next slot are planned ahead; opening the Schedule plans up to 8 slots. Each new slot is planned as the previous one ends.
 - **Stream choice** (`schedule/StreamPicker.kt`): 720p or 1080p (equal), 0.4–3 GB, at least 30 seeders. Torrents with 100+ seeders come first, smallest file first; thinner swarms only after them, also smallest first. No CAM, AV1, remux, Dolby Vision or XviD; DTS/TrueHD go last. The top 3 are kept per slot as fallbacks.
-- **Torrents** (`torrent/`): works like Stremio's server. Data goes to disk, not RAM; the head and tail of the file load first, plus a band around the estimated live position; then a 32 MB window ahead of the playhead. The DHT state is saved, so later launches find peers sooner. Everything is deleted when the app leaves the screen.
+- **Torrents** (`torrent/`): works like Stremio's server. Data goes to disk, not RAM; the head and tail of the file load first, plus a band around the estimated live position (dropped if the guess turns out wrong); then a 32 MB window ahead of the playhead. The DHT state is saved, so later launches find peers sooner. Everything is deleted when the app leaves the screen.
 - **Subtitles**: the file's own English track if there is one; otherwise OpenSubtitles, matched by file hash.
+- **Movie info**: description, director and cast come from Cinemeta's meta endpoint (`data/MetaClient.kt`) and are cached on disk.
+- **Audio**: a +6 dB loudness boost (Android's LoudnessEnhancer, which limits peaks), since stereo downmixes of 5.1 tracks are quiet.
+- **Tuning card**: one progress bar over the real start-up work (find sources → read the file's header and index → fetch the first pieces at the live position), with a time estimate.
 
 ### Remote
 
 | Key | Action |
 |---|---|
-| ▲ / ▼ / OK | show the on-screen panel (now playing, channels, subtitles) |
+| ▲ / ▼ / OK | show the on-screen panel (now playing, description, crew; Channels / Schedule / Subtitles buttons) |
 | ◀ / ▶ | move between the panel's buttons; OK selects |
 | ▼ or Back | hide the panel |
+| In **Channels** | ▲ / ▼ browse what's on now and next on every channel; OK switches; Back returns |
+| In **Schedule** | ▲ / ▼ browse the current channel's line-up; Back returns |
 | CH+ / CH− / 1–5 | change channel directly |
 
 ### Logs

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Bottom panel: fades from clear (top) to dark (bottom) so the film stays visible behind it. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <gradient
+        android:angle="90"
+        android:centerColor="#A6000000"
+        android:centerY="0.55"
+        android:endColor="#00000000"
+        android:startColor="#E0000000" />
+</shape>

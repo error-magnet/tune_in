@@ -36,10 +36,17 @@ class TorrentStream(
         private const val WINDOW_BYTES = 32L * 1024 * 1024
         private const val HINT_BYTES = 24L * 1024 * 1024
         private const val DEADLINE_PIECES = 4
+        private const val START_PIECES = 2 // pieces at the live position the player needs before it starts
         private const val READ_WAIT_MS = 45_000L
     }
 
-    data class Stats(val peers: Int, val seeds: Int, val downloadRate: Int, val bufferedAheadBytes: Long, val downloadedBytes: Long)
+    /**
+     * Where we are on the way to the first picture:
+     *  1 = finding sources (waiting for the torrent's file list),
+     *  2 = reading the file's header and index (head + tail pieces),
+     *  3 = fetching the first pieces at the live position ([needBytes] is 0 until the player asks for them).
+     */
+    data class Startup(val stage: Int, val haveBytes: Long, val needBytes: Long, val peers: Int, val rate: Int)
 
     @Volatile var handle: TorrentHandle? = null
         private set
@@ -59,6 +66,7 @@ class TorrentStream(
     private var channel: FileChannel? = null
     private var pinned: Set<Int> = emptySet()        // head + tail pieces
     private var window = IntRange.EMPTY               // current playhead window
+    private var hintBand = IntRange.EMPTY             // guessed live-position pieces, fetched before the player asks
     private var pendingHint = -1.0
     private val lock = Any()
 
@@ -131,6 +139,7 @@ class TorrentStream(
         val from = pieceOf((center - HINT_BYTES / 2).coerceAtLeast(0))
         val to = pieceOf((center + HINT_BYTES / 2).coerceAtMost(fileSize - 1))
         for (p in from..to) if (p !in pinned) h.piecePriority(p, Priority.SIX)
+        hintBand = from..to
         L.i(TAG, "${infoHash.take(8)} hint ${"%.3f".format(fraction)} -> pieces $from..$to")
     }
 
@@ -150,6 +159,12 @@ class TorrentStream(
                     h.piecePriority(p, Priority.LOW)
                 }
             }
+            // The guess was wrong: stop spending bandwidth on it (keep whatever overlaps the real window).
+            if (!hintBand.isEmpty() && piece !in hintBand) {
+                for (p in hintBand) if (p !in next && p !in pinned && !h.havePiece(p)) h.piecePriority(p, Priority.IGNORE)
+                L.i(TAG, "${infoHash.take(8)} hint missed (wanted $piece, guessed ${hintBand.first}..${hintBand.last})")
+            }
+            hintBand = IntRange.EMPTY
             for ((i, p) in next.withIndex()) {
                 if (h.havePiece(p)) continue
                 if (i < DEADLINE_PIECES) h.setPieceDeadline(p, 100 + i * 300) else h.piecePriority(p, Priority.SIX)
@@ -215,14 +230,20 @@ class TorrentStream(
         return "%016x".format(hash)
     }
 
-    fun stats(): Stats {
-        val h = handle ?: return Stats(0, 0, 0, 0, 0)
-        val st = runCatching { h.status() }.getOrNull() ?: return Stats(0, 0, 0, 0, 0)
-        var ahead = 0L
-        if (isReady && !window.isEmpty()) {
-            for (p in window) if (h.havePiece(p)) ahead += pieceLen else break
-        }
-        return Stats(st.numPeers(), st.numSeeds(), st.downloadPayloadRate(), ahead, st.totalDone())
+    fun startup(): Startup {
+        val h = handle ?: session.find(Sha1Hash.parseHex(infoHash))?.also { handle = it }
+        val st = h?.let { runCatching { it.status() }.getOrNull() }
+        val peers = st?.numPeers() ?: 0
+        val rate = st?.downloadPayloadRate() ?: 0
+        if (h == null || !isReady) return Startup(1, 0, 0, peers, rate)
+        fun bytes(ps: Iterable<Int>) = ps.sumOf { if (h.havePiece(it)) pieceLen.toLong() else 0L }
+        val pinnedNeed = pinned.size.toLong() * pieceLen
+        val pinnedHave = bytes(pinned)
+        if (pinnedHave < pinnedNeed) return Startup(2, pinnedHave, pinnedNeed, peers, rate)
+        val w = window
+        if (w.isEmpty()) return Startup(3, 0, 0, peers, rate)
+        val first = w.first..minOf(w.last, w.first + START_PIECES - 1)
+        return Startup(3, bytes(first), first.count().toLong() * pieceLen, peers, rate)
     }
 
     fun close() {
