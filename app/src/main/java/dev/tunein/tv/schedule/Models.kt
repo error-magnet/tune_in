@@ -45,10 +45,33 @@ sealed class ChannelSource {
      * (what people know) and the best-rated films with at least [acclaimedMinVotes] votes
      * (the discoveries). [fallback] is used when no TMDB token is configured.
      */
-    data class Tmdb(val query: String, val fallback: ChannelSource, val acclaimedMinVotes: Int = 500) : ChannelSource()
+    data class Tmdb(
+        val query: String,
+        val fallback: ChannelSource,
+        val acclaimedMinVotes: Int = 500,
+        /** false: just the best-rated films (no popular half). */
+        val blend: Boolean = true,
+        val size: Int = Channels.MIX_POOL_SIZE,
+    ) : ChannelSource()
 
-    /** A fixed list bundled with the app (assets/[asset]), already in rank order. */
-    data class Fixed(val asset: String) : ChannelSource()
+    /**
+     * A fixed list bundled with the app (assets/[asset]), already in rank order, optionally
+     * filtered by each film's original language ("lang" in the asset).
+     */
+    data class Fixed(val asset: String, val languages: Languages = Languages.ANY) : ChannelSource()
+}
+
+enum class Languages {
+    ANY,
+    ENGLISH,
+    /** Not English, and not Indian-language cinema (Hindi, Tamil, Telugu, …). */
+    WORLD;
+
+    fun accepts(lang: String?): Boolean = when (this) {
+        ANY -> true
+        ENGLISH -> lang == null || lang == "en"
+        WORLD -> lang != null && lang != "en" && lang !in Channels.INDIAN_LANGUAGES
+    }
 }
 
 /**
@@ -72,19 +95,30 @@ object Channels {
     private const val MIX_VARIETY = 75.0
 
     // TMDB filters shared by every channel: feature length, no animation / documentaries / TV movies.
-    private const val TMDB_COMMON = "with_runtime.gte=70&with_runtime.lte=240&without_genres=16,99,10770"
+    private const val TMDB_BASE = "with_runtime.gte=70&with_runtime.lte=240&without_genres=16,99,10770"
+    // Channels 1–5 are English-language films; everything else goes to World Cinema.
+    private const val TMDB_COMMON = "with_original_language=en&$TMDB_BASE"
+
+    /** Left out of World Cinema (no Bollywood or other Indian commercial cinema). */
+    val INDIAN_LANGUAGES = setOf("hi", "ta", "te", "ml", "kn", "mr", "bn", "pa", "gu", "or", "as")
+
+    // World Cinema: TMDB can't exclude a language, so list the ones to include (all but English
+    // and Indian languages).
+    private const val WORLD_LANGUAGES =
+        "fr|ja|ko|it|es|de|zh|cn|sv|da|fa|pt|ru|tr|pl|no|nb|fi|nl|el|ar|he|th|hu|cs|ro|is|id|uk|sr|hr|bs|" +
+            "et|lt|lv|sk|sl|bg|ka|hy|vi|ca|eu|gl|ga|cy|af|tl|ms|ky|kk|mn|sq|mk|ps|ku|wo|yo|zu|xh|am|sw|bo|km|lo|my|ne|si|ur"
     // Genre channels play films from 1980 on; older ones belong to Classic.
     private const val MODERN_YEAR = 1980
     private const val TMDB_MODERN = "primary_release_date.gte=$MODERN_YEAR-01-01&$TMDB_COMMON"
 
     val ALL = listOf(
         ChannelConfig(
-            1, "Action", "action-v7",
+            1, "Action", "action-v8",
             ChannelSource.Tmdb("with_genres=28&$TMDB_MODERN", ChannelSource.Genre(listOf("Action"), minYear = MODERN_YEAR)),
             variety = MIX_VARIETY,
         ),
         ChannelConfig(
-            2, "Romedy", "romedy-v7",
+            2, "Romedy", "romedy-v8",
             ChannelSource.Tmdb(
                 "with_genres=10749,35&$TMDB_MODERN",
                 ChannelSource.Genre(listOf("Romance"), alsoGenre = "Comedy", minYear = MODERN_YEAR),
@@ -93,7 +127,7 @@ object Channels {
             variety = MIX_VARIETY,
         ),
         ChannelConfig(
-            3, "Classic", "classic-v6",
+            3, "Classic", "classic-v7",
             ChannelSource.Tmdb(
                 "primary_release_date.lte=${MODERN_YEAR - 1}-12-31&$TMDB_COMMON",
                 ChannelSource.Era(1940, MODERN_YEAR - 1),
@@ -102,7 +136,7 @@ object Channels {
             variety = MIX_VARIETY,
         ),
         ChannelConfig(
-            4, "Thriller & Mystery", "thrillmyst-v7",
+            4, "Thriller & Mystery", "thrillmyst-v8",
             ChannelSource.Tmdb(
                 "with_genres=53|9648&$TMDB_MODERN",
                 ChannelSource.Genre(listOf("Thriller", "Mystery"), minYear = MODERN_YEAR),
@@ -110,7 +144,18 @@ object Channels {
             "Thriller/Mystery",
             variety = MIX_VARIETY,
         ),
-        ChannelConfig(5, "IMDb Top 250", "imdb250-v2", ChannelSource.Fixed("imdb_top250.json"), "Top 250"),
+        ChannelConfig(5, "IMDb Top 250", "imdb250-v3", ChannelSource.Fixed("imdb_top250.json", Languages.ENGLISH), "Top 250"),
+        ChannelConfig(
+            6, "World Cinema", "world-v1",
+            ChannelSource.Tmdb(
+                "with_original_language=$WORLD_LANGUAGES&$TMDB_BASE",
+                fallback = ChannelSource.Fixed("imdb_top250.json", Languages.WORLD),
+                acclaimedMinVotes = 1000,
+                blend = false,
+                size = POOL_SIZE,
+            ),
+            "World",
+        ),
     )
 }
 

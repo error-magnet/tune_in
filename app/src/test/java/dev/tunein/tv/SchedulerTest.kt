@@ -1,5 +1,6 @@
 package dev.tunein.tv
 
+import dev.tunein.tv.schedule.Languages
 import dev.tunein.tv.schedule.Movie
 import dev.tunein.tv.schedule.Pool
 import dev.tunein.tv.schedule.RawStream
@@ -128,5 +129,17 @@ class SchedulerTest {
         val narrow = deepShare(Scheduler.RANK_WEIGHT_OFFSET)
         val wide = deepShare(75.0)
         assertTrue("wide=$wide narrow=$narrow", wide > narrow + 0.05)
+    }
+
+    @Test
+    fun languageFiltersSplitEnglishAndWorldCinema() {
+        assertTrue(Languages.ENGLISH.accepts("en"))
+        assertTrue(!Languages.ENGLISH.accepts("ja"))
+        assertTrue(Languages.WORLD.accepts("ja"))
+        assertTrue(Languages.WORLD.accepts("fr"))
+        assertTrue(!Languages.WORLD.accepts("en"))
+        assertTrue(!Languages.WORLD.accepts("hi")) // no Bollywood
+        assertTrue(!Languages.WORLD.accepts("ta"))
+        assertTrue(!Languages.WORLD.accepts(null))
     }
 }

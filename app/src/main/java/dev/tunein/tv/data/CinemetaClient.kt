@@ -83,10 +83,11 @@ class CinemetaClient(
                 fun list(sort: String): List<Movie> =
                     (1..TMDB_PAGES).map { p -> pages.submit<List<Movie>> { tmdb.discoverPage("${source.query}&$sort", p) } }
                         .flatMap { runCatching { it.get() }.getOrDefault(emptyList()) }
-                val popular = list("sort_by=vote_count.desc")
+                val popular = if (source.blend) list("sort_by=vote_count.desc") else emptyList()
                 val acclaimed = list("sort_by=vote_average.desc&vote_count.gte=${source.acclaimedMinVotes}")
                 // Runtimes aren't known yet (TMDB already filtered on them), so no Scheduler.eligible here.
-                val pool = Pool.mix(popular, acclaimed)
+                val pool = if (source.blend) Pool.mix(popular, acclaimed, source.size)
+                else acclaimed.distinctBy { it.imdbId }.take(source.size).mapIndexed { i, m -> m.copy(rank = i) }
                 L.i(TAG, "${ch.name}: TMDB ${popular.size} popular + ${acclaimed.size} acclaimed -> pool ${pool.size} in ${System.currentTimeMillis() - started} ms")
                 if (pool.isNotEmpty()) writeCache(cache, pool)
                 return pool
@@ -98,7 +99,7 @@ class CinemetaClient(
                 is ChannelSource.Era ->
                     (s.fromYear..s.toYear).map { y -> pages.submit<List<Movie>> { fetchPage("year", "genre=$y", 0) } }
                         .flatMap { runCatching { it.get() }.getOrDefault(emptyList()) }
-                is ChannelSource.Fixed -> return fixedList(s.asset)
+                is ChannelSource.Fixed -> return fixedList(s)
                 is ChannelSource.Tmdb -> emptyList()
             }
             val alsoGenre = (source as? ChannelSource.Genre)?.alsoGenre
@@ -115,10 +116,11 @@ class CinemetaClient(
     }
 
     /** A bundled list is used as-is (in its own order), only filtered for runtime. */
-    private fun fixedList(asset: String): List<Movie> {
-        val arr = JSONObject(readAsset(asset)).getJSONArray("movies")
-        val movies = (0 until arr.length()).map { i ->
-            val o = arr.getJSONObject(i)
+    private fun fixedList(src: ChannelSource.Fixed): List<Movie> {
+        val arr = JSONObject(readAsset(src.asset)).getJSONArray("movies")
+        val movies = (0 until arr.length()).map { arr.getJSONObject(it) }.filter { o ->
+            src.languages.accepts(o.optString("lang").ifBlank { null })
+        }.mapIndexed { i, o ->
             Movie(
                 imdbId = o.getString("id"),
                 name = o.optString("name"),

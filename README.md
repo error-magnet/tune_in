@@ -5,11 +5,12 @@ schedule says is airing right now, joining mid-movie like real TV.
 
 | CH | Channel | Pool |
 |---|---|---|
-| 1 | Action | TMDB, from 1980 on: 500 films mixing the most-voted (rated 6.2+) with the best-rated (500+ votes) |
-| 2 | Romedy | TMDB: romance + comedy from 1980 on, same mix (300+ votes for the acclaimed half) |
-| 3 | Classic | TMDB: released up to 1979, same mix (300+ votes for the acclaimed half) |
-| 4 | Thriller & Mystery | TMDB: thriller or mystery from 1980 on, same mix |
-| 5 | IMDb Top 250 | bundled `assets/imdb_top250.json` (community snapshot, Nov 2022; rebuild with `python3 tools/build_top250.py`) |
+| 1 | Action | TMDB, English-language, from 1980 on: 500 films mixing the most-voted (rated 6.2+) with the best-rated (500+ votes) |
+| 2 | Romedy | TMDB, English-language: romance + comedy from 1980 on, same mix (300+ votes for the acclaimed half) |
+| 3 | Classic | TMDB, English-language: released up to 1979, same mix (300+ votes for the acclaimed half) |
+| 4 | Thriller & Mystery | TMDB, English-language: thriller or mystery from 1980 on, same mix |
+| 5 | IMDb Top 250 | bundled `assets/imdb_top250.json` (community snapshot, Nov 2022), English-language films only; rebuild with `python3 tools/build_top250.py && python3 tools/tag_languages.py` |
+| 6 | World Cinema | TMDB: the 250 best-rated non-English films with 1,000+ votes; no Hindi or other Indian-language films |
 
 Without a TMDB token, channels 1–4 fall back to Cinemeta (Stremio's catalog), which gives weaker picks.
 
