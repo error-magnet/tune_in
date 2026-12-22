@@ -46,7 +46,7 @@ ExoPlayer ◄── http://127.0.0.1:<port>/<infoHash>/<fileIdx> ◄── Strea
 The TCL ROM hides app logs from logcat, so the app also writes them to a file:
 
 ```bash
-adb shell run-as dev.tunein.tv cat files/tunein.log
+adb shell cat /sdcard/Android/data/dev.tunein.tv/files/tunein.log
 ```
 
 ## Build

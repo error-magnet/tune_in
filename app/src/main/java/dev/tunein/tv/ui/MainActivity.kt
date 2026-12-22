@@ -6,6 +6,7 @@ import android.media.audiofx.LoudnessEnhancer
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.View
@@ -64,7 +65,10 @@ class MainActivity : ComponentActivity() {
         private const val TAG = "TuneIn"
         private const val PREFETCH_BEFORE_END_MS = 10 * 60_000L
         private const val STALL_FAILOVER_MS = 60_000L
+        private const val MAX_BUFFERING_MS = 240_000L // give up on a torrent even if it is trickling in
+        private const val MIN_ALIVE_RATE = 100 * 1024 // bytes/s
         private const val OSD_MS = 10_000L
+        private const val SLOW_UI_MS = 100L
         private const val LOUDNESS_GAIN_MB = 600 // +6 dB: stereo downmixes of 5.1 tracks come out quiet
         private const val EXT_SUB_LABEL = "English (OpenSubtitles)"
     }
@@ -119,13 +123,16 @@ class MainActivity : ComponentActivity() {
     private var stream: TorrentStream? = null
     private var prefetchHash: String? = null
     private var bufferingSince = 0L
+    private var lastDataAt = 0L       // last time the torrent was downloading at a useful speed
     private var tuneStartedAt = 0L
     private var osdUntil = 0L
     private var offAir = false        // current slot has nothing playable; wait for the next one
     private var subsApplied = false
     private var warmedOthers = false
 
-    private var startJob: Job? = null
+    private var statusJob: Job? = null
+    private var warmJob: Job? = null
+    @Volatile private var startup: TorrentStream.Startup? = null
     private var tuneJob: Job? = null
     private var tickJob: Job? = null
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
@@ -202,20 +209,21 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         channelIdx = app.lastChannel - 1
         refreshControls()
-        startJob = lifecycleScope.launch {
-            showCard(channelLabel(), "Starting up…", "")
-            withContext(app.engineLane) { app.engine.start() }
-            tune()
-            warmPools()
-            startTicker()
-        }
+        // The lane runs in order, so the first engine.open() simply queues up behind this. The
+        // line-up and the menus don't need the engine and are usable straight away.
+        app.appScope.launch(app.engineLane) { app.engine.start() }
+        tune()
+        startTicker()
     }
 
     override fun onStop() {
         super.onStop()
         // No background downloading: when the TV leaves the app, drop everything.
-        startJob?.cancel()
         tuneJob?.cancel()
+        subsJob?.cancel()
+        statusJob?.cancel()
+        warmJob?.cancel()
+        warmedOthers = false
         tickJob?.cancel()
         sheetJob?.cancel()
         player.stop()
@@ -253,6 +261,7 @@ class MainActivity : ComponentActivity() {
         player.clearMediaItems()
         entry = null
         stream = null
+        startup = null
         offAir = false
         bufferingSince = 0
         hasPlayed = false
@@ -300,14 +309,18 @@ class MainActivity : ComponentActivity() {
         tuningSpinner.progress = 0
         loadInfo(e)
         L.i(TAG, "tuning ${e.movie.name} via ${opt.title} (${opt.seeders} seeders, ${opt.sizeBytes / 1_048_576} MB)")
-        val s = app.engine.open(opt.infoHash, opt.fileIdx)
-        stream = s
-        app.engine.keepOnly(setOfNotNull(opt.infoHash, prefetchHash))
-
-        // Start fetching around the live position right away (fraction of the film's runtime).
-        val offset = (System.currentTimeMillis() - e.startMs).coerceAtLeast(0)
+        val keep = setOfNotNull(opt.infoHash, prefetchHash)
         val runtimeMs = (if (e.movie.runtimeMin > 0) e.movie.runtimeMin else Scheduler.DEFAULT_RUNTIME_MIN) * 60_000.0
-        s.hintPosition(offset / runtimeMs)
+        // Engine calls wait for libtorrent's own thread (seconds, on a busy TV): never on the UI thread.
+        val s = withContext(app.engineLane) {
+            app.engine.open(opt.infoHash, opt.fileIdx).also {
+                app.engine.keepOnly(keep)
+                // Start fetching around the live position right away (fraction of the film's runtime).
+                it.hintPosition((System.currentTimeMillis() - e.startMs).coerceAtLeast(0) / runtimeMs)
+            }
+        }
+        stream = s
+        watchStatus(s)
 
         val ok = withContext(Dispatchers.IO) { s.awaitReady(45_000) }
         if (!ok) {
@@ -333,6 +346,18 @@ class MainActivity : ComponentActivity() {
             if (stream === s) {
                 extSubUrl = found
                 maybeAttachExternalSubs()
+            }
+        }
+    }
+
+    /** Polls the torrent's progress off the UI thread, only while the tuning card needs it. */
+    private fun watchStatus(s: TorrentStream) {
+        statusJob?.cancel()
+        startup = null
+        statusJob = lifecycleScope.launch {
+            while (isActive && stream === s) {
+                if (tuning.visibility == View.VISIBLE) startup = withContext(Dispatchers.IO) { s.startup() }
+                delay(1_000)
             }
         }
     }
@@ -426,19 +451,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Fetch every channel's movie list in the background (only slow the first time ever). */
-    private fun warmPools() {
-        app.appScope.launch(Dispatchers.IO) {
-            channels.filter { it != channel() }.forEach { runCatching { app.repo.warmPool(it) } }
-        }
-    }
-
     /** Plan the other channels in the background so switching to them is quick. */
     private fun warmOtherChannels() {
         warmedOthers = true
-        app.appScope.launch {
+        warmJob = lifecycleScope.launch(Dispatchers.IO) {
             delay(15_000)
-            for (ch in channels) runCatching { app.repo.schedule(ch) }
+            for (ch in channels) {
+                if (!isActive) return@launch
+                runCatching { app.repo.schedule(ch) }
+            }
         }
     }
 
@@ -448,7 +469,7 @@ class MainActivity : ComponentActivity() {
         tickJob?.cancel()
         tickJob = lifecycleScope.launch {
             while (isActive) {
-                tick()
+                timed("tick") { tick() }
                 delay(1_000)
             }
         }
@@ -470,15 +491,18 @@ class MainActivity : ComponentActivity() {
             if (stalled > 2_000 && tuning.visibility != View.VISIBLE) {
                 showCard(channelLabel(), entry?.let { movieTitle(it) } ?: "", "")
             }
-            if (stalled > STALL_FAILOVER_MS) {
+            // Slow but still downloading is not a stall: switching torrents would start from zero.
+            if ((startup?.rate ?: 0) >= MIN_ALIVE_RATE) lastDataAt = now
+            val silent = now - maxOf(lastDataAt, bufferingSince)
+            if (silent > STALL_FAILOVER_MS || stalled > MAX_BUFFERING_MS) {
                 bufferingSince = 0
-                failover("stalled for ${stalled / 1000}s")
+                failover("buffering for ${stalled / 1000}s, no useful data for ${silent / 1000}s")
             }
         }
 
         val s = stream
         if (tuning.visibility == View.VISIBLE && !offAir && player.playbackState != Player.STATE_ENDED && s != null) {
-            showProgress(s, now)
+            startup?.let { showProgress(it, now) }
         }
 
         if (osd.visibility == View.VISIBLE) {
@@ -494,8 +518,10 @@ class MainActivity : ComponentActivity() {
         if (prefetchHash == opt.infoHash) return
         prefetchHash = opt.infoHash
         L.i(TAG, "prefetching ${next.movie.name}")
-        val s = app.engine.open(opt.infoHash, opt.fileIdx)
-        lifecycleScope.launch(Dispatchers.IO) { s.awaitReady(120_000) } // fetches head + tail pieces
+        lifecycleScope.launch {
+            val s = withContext(app.engineLane) { app.engine.open(opt.infoHash, opt.fileIdx) }
+            withContext(Dispatchers.IO) { s.awaitReady(120_000) } // fetches head + tail pieces
+        }
     }
 
     // ---- overlays --------------------------------------------------------------------------
@@ -515,8 +541,7 @@ class MainActivity : ComponentActivity() {
      * find sources (0–15 %), read the file's header and index (15–70 %), then fetch the first
      * pieces at the live position (70–100 %). The viewer just sees "Tuning in" and a time estimate.
      */
-    private fun showProgress(s: TorrentStream, now: Long) {
-        val su = s.startup()
+    private fun showProgress(su: TorrentStream.Startup, now: Long) {
         smoothRate = if (smoothRate == 0.0) su.rate.toDouble() else smoothRate * 0.7 + su.rate * 0.3
         val secs = (now - tuneStartedAt) / 1000
         if (secs % 5 == 0L) L.i(TAG, "tuning +${secs}s: stage ${su.stage} ${su.haveBytes / 1_048_576}/${su.needBytes / 1_048_576} MB, ${su.peers} peers, ${su.rate / 1024} KB/s")
@@ -668,7 +693,7 @@ class MainActivity : ComponentActivity() {
         tuning.alpha = 0f
         sheet.visibility = View.VISIBLE
         sheetScroll.scrollTo(0, 0)
-        renderSheet(focusIdx = if (mode == Sheet.CHANNELS) channelIdx else 0)
+        timed("open guide") { renderSheet(focusIdx = if (mode == Sheet.CHANNELS) channelIdx else 0) }
         sheetJob?.cancel()
         sheetJob = lifecycleScope.launch {
             if (mode == Sheet.CHANNELS) loadChannels() else loadSchedule()
@@ -954,9 +979,30 @@ class MainActivity : ComponentActivity() {
 
     private var swallowUp = -1
 
+    /** Logs work that holds up the UI thread long enough to notice. */
+    private inline fun <T> timed(what: String, block: () -> T): T {
+        val t0 = SystemClock.uptimeMillis()
+        return block().also {
+            val ms = SystemClock.uptimeMillis() - t0
+            if (ms > SLOW_UI_MS) L.w(TAG, "slow UI: $what took $ms ms")
+        }
+    }
+
+    /** Logs how long after the key press its result reached the screen. */
+    private fun logKeyLatency(event: KeyEvent) {
+        val handled = SystemClock.uptimeMillis() - event.eventTime
+        playerView.rootView.postOnAnimation {
+            playerView.post {
+                val drawn = SystemClock.uptimeMillis() - event.eventTime
+                L.i(TAG, "key ${event.keyCode}: handled after $handled ms, drawn after $drawn ms")
+            }
+        }
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
         val down = event.action == KeyEvent.ACTION_DOWN
+        if (down && event.repeatCount == 0) logKeyLatency(event)
         if (!down && code == swallowUp) {
             swallowUp = -1
             return true

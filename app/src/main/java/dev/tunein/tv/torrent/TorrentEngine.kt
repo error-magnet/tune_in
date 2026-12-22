@@ -9,6 +9,8 @@ import org.libtorrent4j.swig.session_handle
 import org.libtorrent4j.swig.settings_pack
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * One libtorrent session for the whole app, tuned like Stremio's streaming server:
@@ -44,7 +46,9 @@ class TorrentEngine(private val root: File, private val stateFile: File) {
         )
     }
 
-    private val session = SessionManager(false)
+    // Lazy: this loads the native library, which would otherwise hold up the app's first frame.
+    private val session by lazy { SessionManager(false) }
+    private val cleaned = CountDownLatch(1) // leftovers from a previous run are gone
     private val streams = ConcurrentHashMap<String, TorrentStream>()
     @Volatile private var running = false
     private var saver: java.util.Timer? = null
@@ -60,6 +64,7 @@ class TorrentEngine(private val root: File, private val stateFile: File) {
         if (running) return
         root.deleteRecursively() // leftovers from a previous run are never reused
         root.mkdirs()
+        cleaned.countDown()
         val sp = SettingsPack()
             .connectionsLimit(100)           // ~55 per torrent like Stremio, room for the prefetch
             .activeDownloads(4)
@@ -79,6 +84,7 @@ class TorrentEngine(private val root: File, private val stateFile: File) {
         int(settings_pack.int_types.request_timeout, 8)          // default 60 s; Stremio uses ~4 s
         int(settings_pack.int_types.piece_timeout, 6)
         int(settings_pack.int_types.min_reconnect_time, 20)
+        int(settings_pack.int_types.stop_tracker_timeout, 1)     // default 5 s: re-opening the app waits for this
         bool(settings_pack.bool_types.announce_to_all_trackers, true)
         bool(settings_pack.bool_types.announce_to_all_tiers, true)
         bool(settings_pack.bool_types.strict_end_game_mode, false) // let slow blocks be re-requested elsewhere
@@ -147,7 +153,11 @@ class TorrentEngine(private val root: File, private val stateFile: File) {
         L.i(TAG, "removed $hash")
     }
 
-    fun freeBytes(): Long = root.apply { mkdirs() }.usableSpace
+    /** Free space once old downloads are gone, so it waits for a start/stop in progress. Blocking. */
+    fun freeBytes(): Long {
+        cleaned.await(10, TimeUnit.SECONDS)
+        return synchronized(this) { root.apply { mkdirs() }.usableSpace }
+    }
 
     fun downloadRate(): Long = if (running) session.downloadRate() else 0
 }

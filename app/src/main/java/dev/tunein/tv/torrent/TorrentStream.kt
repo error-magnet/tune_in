@@ -149,7 +149,11 @@ class TorrentStream(
         synchronized(lock) {
             if (piece in pinned) return                     // head/tail reads don't move the playhead
             if (!window.isEmpty() && window.first == piece) return
-            val n = (WINDOW_BYTES / pieceLen).toInt().coerceIn(DEADLINE_PIECES + 2, 100)
+            // Before seeking to the live position, players read a little near the start of the file.
+            // That isn't the playhead: fetch just what it asks for and keep the guess going.
+            val probing = !hintBand.isEmpty() && piece < firstPiece + (hintBand.first - firstPiece) / 2
+            val n = if (probing) DEADLINE_PIECES
+            else (WINDOW_BYTES / pieceLen).toInt().coerceIn(DEADLINE_PIECES + 2, 100)
             val next = piece..minOf(lastPiece, piece + n)
             val jumped = window.isEmpty() || piece !in window
             if (jumped) {
@@ -160,11 +164,11 @@ class TorrentStream(
                 }
             }
             // The guess was wrong: stop spending bandwidth on it (keep whatever overlaps the real window).
-            if (!hintBand.isEmpty() && piece !in hintBand) {
+            if (!probing && !hintBand.isEmpty() && piece !in hintBand) {
                 for (p in hintBand) if (p !in next && p !in pinned && !h.havePiece(p)) h.piecePriority(p, Priority.IGNORE)
                 L.i(TAG, "${infoHash.take(8)} hint missed (wanted $piece, guessed ${hintBand.first}..${hintBand.last})")
             }
-            hintBand = IntRange.EMPTY
+            if (!probing) hintBand = IntRange.EMPTY
             for ((i, p) in next.withIndex()) {
                 if (h.havePiece(p)) continue
                 if (i < DEADLINE_PIECES) h.setPieceDeadline(p, 100 + i * 300) else h.piecePriority(p, Priority.SIX)

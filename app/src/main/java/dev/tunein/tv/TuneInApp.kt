@@ -42,7 +42,7 @@ class TuneInApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        L.init(filesDir)
+        L.init(getExternalFilesDir(null) ?: filesDir, legacyDir = filesDir)
         L.i("TuneIn", "---- app start ----")
         engine = TorrentEngine(File(cacheDir, "torrents"), File(filesDir, "session.state"))
         server = StreamServer(engine)

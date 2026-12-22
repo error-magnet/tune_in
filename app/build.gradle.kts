@@ -18,8 +18,8 @@ android {
         applicationId = "dev.tunein.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.3.0"
+        versionCode = 3
+        versionName = "0.4.0"
         buildConfigField("String", "TMDB_TOKEN", "\"${localProps.getProperty("tmdb.token", "")}\"")
         ndk {
             // Google TVs (incl. many TCL models) often run a 32-bit userland; the emulator on Apple Silicon is arm64.

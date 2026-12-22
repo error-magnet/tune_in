@@ -62,10 +62,6 @@ class ScheduleRepository(
         return if (st?.genre == ch.key) st.entries.toList() else emptyList()
     }
 
-    fun warmPool(ch: ChannelConfig) {
-        cinemeta.pool(ch)
-    }
-
     /** Returns the schedule, extended so it covers [nowMs] plus a few hours. */
     suspend fun schedule(
         ch: ChannelConfig,
@@ -96,6 +92,8 @@ class ScheduleRepository(
         }
 
     private fun extend(st: State, ch: ChannelConfig, nowMs: Long, upcoming: Int) {
+        // Usually the line-up is already long enough: don't parse the whole movie list for nothing.
+        if (st.entries.count { it.endMs > nowMs } >= upcoming) return
         val movies = cinemeta.pool(ch)
         require(movies.isNotEmpty()) { "No movies found for ${ch.name}" }
         var cursor = st.entries.lastOrNull()?.endMs ?: st.chainStart
